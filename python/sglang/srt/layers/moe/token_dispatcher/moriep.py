@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import functools
 import logging
+import math
 import os
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, NamedTuple, Optional
@@ -159,6 +160,31 @@ def segmented_rows_fit(*, stride: int, ep_size: int, total_rows: int) -> bool:
 
 def _max_dispatch_tokens_per_rank() -> int:
     return mori_max_dispatch_tokens_per_rank(get_server_args())
+
+
+def _tbo_second_microbatch_rows(rows: int) -> int:
+    """Most MoE rows per rank the second TBO micro-batch of a ``rows``-row batch holds.
+
+    MaybeTboDeepEPDispatcher hands instance 1 only that micro-batch. The TBO splitter
+    keeps a sequence-boundary split within (1 - threshold) of the parent's tokens and
+    otherwise cuts a sequence in two (ceil(rows / 2) each); its one exception, the
+    sequence-boundary fallback, needs fewer than two tokens per request. A decode or
+    verify split takes half the requests.
+    """
+    from sglang.srt.layers.moe.utils import get_tbo_token_distribution_threshold
+
+    threshold = get_tbo_token_distribution_threshold()
+    if not 0.0 <= threshold <= 0.5:
+        return rows
+    server_args = get_server_args()
+    requests = max(
+        1,
+        (server_args.max_running_requests or rows)
+        // max(1, get_parallel().attn_dp_size),
+    )
+    tokens_per_request = max(2, server_args.speculative_num_draft_tokens or 1)
+    bound = max(math.ceil(rows * (1.0 - threshold)), requests * tokens_per_request)
+    return min(rows, -(-bound // 256) * 256)
 
 
 def _should_record_expert_distribution() -> bool:
@@ -643,8 +669,36 @@ _EPV2_MIN_PER_RANK_VMM_GB = 4
 
 def _epv2_per_rank_vmm_gb(cfg) -> int:
     # The window only reserves virtual address space, so size it to the arena.
-    required_gb = -(-_epv2_arena_bytes(cfg) // (1 << 30))
+    # MORI sizes formula-built arenas (AsyncLL, internode) itself, resolving the
+    # receive layout, direct sources and compact reserve the way the op will; the
+    # intranode arena comes from compiled plans, so estimate that one here.
+    from mori.ops.dispatch_combine_v2 import EpDispatchCombineOp
+
+    try:
+        required = EpDispatchCombineOp.per_rank_vmm(cfg)
+    except (AttributeError, NotImplementedError):
+        required = _epv2_arena_bytes(cfg)
+    required_gb = -(-required // (1 << 30))
     return max(_EPV2_MIN_PER_RANK_VMM_GB, required_gb)
+
+
+def _mori_compact_reserve_resolves(cfg_kwargs: dict) -> bool:
+    """Whether MORI would run a compact AsyncLL op built from ``cfg_kwargs`` as
+    compact reserve (ROCm/mori#1105): senders reserve their rows in the receiver's
+    packed output and place them there, so the op carries no landing region and its
+    decode rounds skip the receive copy, at the segmented layout's transfer cost."""
+    try:
+        from mori.ops.dispatch_combine_v2 import EpDispatchCombineConfig
+        from mori.ops.dispatch_combine_v2.hip_backend import EpDispatchCombineOpHip
+    except ImportError:
+        return False
+    if not hasattr(EpDispatchCombineOpHip, "_asyncll_reserve"):
+        return False
+    cfg = EpDispatchCombineConfig(**cfg_kwargs, kernel_backend="hip")
+    props = torch.cuda.get_device_properties(torch.cuda.current_device())
+    arch = (getattr(props, "gcnArchName", "") or "").split(":")[0]
+    mode, _ = EpDispatchCombineOpHip._asyncll_options(cfg, arch)
+    return bool(EpDispatchCombineOpHip._asyncll_reserve(mode, cfg, arch))
 
 
 # MORI EPv2 per-token scale layout: (scale_dim, bytes per scale) for each dispatch dtype.
@@ -755,11 +809,14 @@ def init_mori_epv2_op(
             cfg_kwargs.update(async_ll_own_sdma_queue=True)
         # The segmented receive layout needs no switch: "auto" lets
         # MORI build it only where this op's config supports it. fp8/fp4 dispatch
-        # can be dequantized before the MoE; kept to the measured dtypes.
+        # can be dequantized before the MoE; kept to the measured dtypes. A compact
+        # op that MORI runs as compact reserve is preferred: same zero-copy receive,
+        # no landing region (~0.9 GiB per op for DSV4 at 16K rows/rank).
         if (
             async_ll_transport == "sdma"
             and "async_ll_recv_layout" in cfg_fields
             and dispatch_dtype in (DispatchDtype.bf16, DispatchDtype.mxfp8)
+            and not _mori_compact_reserve_resolves(cfg_kwargs)
         ):
             cfg_kwargs.update(async_ll_recv_layout="auto")
     cfg = EpDispatchCombineConfig(
@@ -1525,6 +1582,12 @@ class _MoriEPv2DispatcherImplBase(_MoriEPDispatcherImplBase):
 
     def __init__(self, async_finish: bool, **kwargs):
         super().__init__(**kwargs)
+        if self.instance_id > 0 and self._tbo_enabled:
+            # Instance 1 only carries the second TBO micro-batch; sized for the full
+            # batch, its arena holds rows it can never receive.
+            self.num_max_dispatch_tokens_per_rank = _tbo_second_microbatch_rows(
+                self.num_max_dispatch_tokens_per_rank
+            )
         try:
             from mori.cco import Communicator  # noqa: F401
             from mori.ops.dispatch_combine_v2 import EpDispatchCombineOp  # noqa: F401
@@ -1692,6 +1755,11 @@ class _MoriEPv2DispatcherImplBase(_MoriEPDispatcherImplBase):
             raise ValueError(
                 "MORI EPv2 expects BF16 activations before transport quantization; "
                 f"hidden_states.dtype={hidden_states.dtype}"
+            )
+        if hidden_states.shape[0] > self.num_max_dispatch_tokens_per_rank:
+            raise RuntimeError(
+                f"MORI EPv2 instance {self.instance_id}: {hidden_states.shape[0]} MoE "
+                f"rows exceed its {self.num_max_dispatch_tokens_per_rank} rows per rank"
             )
         return super().dispatch_a(hidden_states, topk_output)
 
